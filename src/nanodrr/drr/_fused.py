@@ -2,6 +2,7 @@ from collections.abc import Callable
 
 import torch
 from jaxtyping import Float
+from torch._functorch import eager_transforms
 
 from ..data import Subject
 
@@ -9,6 +10,8 @@ from ..data import Subject
 DEVICE_BACKENDS = {"cuda": "triton", "mps": "metal"}
 FUSED_BACKENDS = tuple(DEVICE_BACKENDS.values())
 FUSED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+# Whether dynamo can trace a `torch.autograd.Function` with a custom `jvp` rule
+DYNAMO_TRACES_JVP = torch.__version__ >= "2.16"
 
 
 def fused_supported(subject: Subject, B: int, n_pixels: int) -> bool:
@@ -68,7 +71,8 @@ def pick_fused_backend(
 
 
 def register_fused_op(name: str, op_name: str, forward: Callable, backward: Callable):
-    """Register `forward` and `backward` as the differentiable op `nanodrr::{op_name}` and return it.
+    """Register `forward` and `backward` as the differentiable op `nanodrr::{op_name}` and return a
+    function that calls it, raising if forward-mode AD is attempted.
 
     Both take dense tensors on the backend's device: `vol` and `lab` are `[D, H, W]`, `M` is `[B, 3, 4]`
     (camera → voxel pixel coordinates), `src` is `[B, N, 3]` or `[B, 1, 3]`, `tgt` is `[B, N, 3]` and
@@ -156,7 +160,9 @@ def register_fused_op(name: str, op_name: str, forward: Callable, backward: Call
         vol, lab, M, src, tgt, step = ctx.saved_tensors
         need_gvol = ctx.needs_input_grad[0]
         need_gcam = any(ctx.needs_input_grad[i] for i in (3, 4, 5))
-        gvol, gM, gsrc, gtgt, gstep = raymarch_bwd(
+        # Chosen here, not in the forward: the render may predate the forward-mode AD level of `go`'s tangent
+        bwd = raymarch_bwd if torch.autograd.forward_ad._current_level < 0 else RaymarchBwd.apply
+        gvol, gM, gsrc, gtgt, gstep = bwd(
             go,
             vol,
             lab,
@@ -187,7 +193,95 @@ def register_fused_op(name: str, op_name: str, forward: Callable, backward: Call
         )
 
     torch.library.register_autograd(op, autograd_backward, setup_context=setup_context)
-    return raymarch
+
+    # `register_autograd` cannot register a forward-mode rule, and without one PyTorch silently returns
+    # zero tangents. These wrappers add a `jvp` rule that raises. PyTorch invokes it for a tangent at any
+    # level of nested transforms, and never for plain inputs
+    class RaymarchBwd(torch.autograd.Function):
+        generate_vmap_rule = True
+
+        @staticmethod
+        def forward(*args):
+            return raymarch_bwd(*args)
+
+        @staticmethod
+        def setup_context(ctx, inputs, output):
+            pass
+
+        @staticmethod
+        def backward(ctx, *grads):
+            raise NotImplementedError(f"Double backward is not supported on the {name} backend; use backend='torch'")
+
+        @staticmethod
+        def jvp(ctx, *tangents):
+            raise _forward_ad_error(name)
+
+    class Raymarch(torch.autograd.Function):
+        generate_vmap_rule = True
+
+        @staticmethod
+        def forward(*args):
+            return raymarch(*args)
+
+        @staticmethod
+        def setup_context(ctx, inputs, output):
+            setup_context(ctx, inputs, output)
+            # Unused by `jvp`, but the generated vmap rule pairs these with the tensors saved for backward
+            vol, lab, M, src, tgt, step = inputs[:6]
+            ctx.save_for_forward(vol, lab, M.contiguous(), src, tgt, step)
+
+        @staticmethod
+        def backward(ctx, *grads):
+            return autograd_backward(ctx, *grads)
+
+        @staticmethod
+        def jvp(ctx, *tangents):
+            raise _forward_ad_error(name)
+
+    apply_eager = torch.compiler.disable(Raymarch.apply)
+
+    def apply(vol, lab, M, src, tgt, step, n_samples, n_classes, width, soft_labels=False):
+        args = (vol, lab, M, src, tgt, step, n_samples, n_classes, width, soft_labels)
+        # Outside forward-mode AD, call the op directly so that compiled graphs keep it as a single node
+        if torch.autograd.forward_ad._current_level < 0:
+            return raymarch(*args)
+        # Before PyTorch 2.16 this needs a graph break, so `fullgraph=True` is unsupported there
+        if torch.compiler.is_compiling() and not DYNAMO_TRACES_JVP:
+            return apply_eager(*args)
+        return Raymarch.apply(*args)
+
+    return apply
+
+
+def _forward_ad_error(backend: str) -> NotImplementedError:
+    return NotImplementedError(
+        f"Forward-mode AD is not supported on the {backend} backend; use reverse mode (`.backward()` or "
+        "`torch.autograd.grad`) or backend='torch' (before PyTorch 2.15, only with multi-class soft labels)"
+    )
+
+
+@torch.compiler.disable
+def _check_no_dual_tensors(backend: str, *tensors: torch.Tensor) -> None:
+    for tensor in tensors:
+        if torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
+            raise _forward_ad_error(backend)
+
+
+def reject_compiled_dual_inputs(backend: str, *tensors: torch.Tensor) -> None:
+    """Reject dual tensors that a graph compiled inside `forward_ad.dual_level` would silently strip.
+
+    Dynamo's guards do not distinguish dual from plain tensors, so a graph first traced on plain inputs
+    is reused for dual ones and drops their tangents on entry, before the op's `jvp` rule can see them.
+    The only remedy is to check the raw inputs outside the graph, i.e. with a graph break, so
+    `fullgraph=True` is unsupported there. Everywhere else (eager code, and `torch.func` transforms with
+    or without `torch.compile`) the `jvp` rule suffices and this does nothing.
+    """
+    if (
+        torch.compiler.is_compiling()
+        and torch.autograd.forward_ad._current_level >= 0
+        and eager_transforms.JVP_NESTING == 0
+    ):
+        _check_no_dual_tensors(backend, *tensors)
 
 
 def render_fused(
