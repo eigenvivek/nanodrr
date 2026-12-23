@@ -5,6 +5,7 @@ import torch
 
 from nanodrr.camera import make_k_inv, make_rt_inv
 from nanodrr.data.subject import Subject
+from nanodrr.drr._fused import pick_fused_backend
 from nanodrr.drr.renderer import render
 
 
@@ -376,3 +377,108 @@ def test_fused_soft_labels_are_ignored_for_a_single_class(fused):
     soft = render(subject, k_inv, rt_inv, sdd, h, w, n_samples=64, backend=fused.backend, soft_labels=True)
 
     torch.testing.assert_close(soft, hard, rtol=0, atol=0)
+
+
+def _asymmetric_forward_ad_setup(fused):
+    """Asymmetric multi-class volume and pose direction where `backend='torch'` (with `soft_labels=True`)
+    has a nonzero forward-mode tangent on every supported PyTorch version."""
+    size = 16
+    g = torch.Generator().manual_seed(7)
+    ramp = torch.linspace(0.0, 1.0, size).view(1, 1, 1, 1, size).expand(1, 1, size, size, size)
+    image = ramp + 0.2 * torch.rand(1, 1, size, size, size, generator=g)
+    label = (torch.arange(size).view(1, 1, size, 1, 1).expand_as(image) % 2).float()
+    v2w = torch.eye(4, dtype=torch.float32)
+    v2w[:3, 3] = -(size - 1) / 2
+    subject = Subject(
+        imagedata=image,
+        labeldata=label,
+        voxel_to_world=v2w,
+        world_to_voxel=torch.linalg.inv(v2w),
+        voxel_to_grid=Subject._make_voxel_to_grid(image.shape),
+        isocenter=torch.zeros(3, dtype=torch.float32),
+        max_label=1,
+        convert_to_mu=False,
+    ).to(fused.device)
+    k_inv, rt_inv, sdd, h, w = make_camera(fused.device, height=8, width=8)
+    d_rt = torch.zeros_like(rt_inv)
+    d_rt[0, 0, 3] = 5.0
+    return subject, k_inv, rt_inv, d_rt, sdd, h, w
+
+
+@pytest.mark.parametrize("backend_choice", ["explicit", "auto"])
+@pytest.mark.parametrize("soft_labels", [True, False])
+def test_fused_rejects_forward_ad_with_actionable_error(fused, backend_choice, soft_labels):
+    subject, k_inv, rt_inv, d_rt, sdd, h, w = _asymmetric_forward_ad_setup(fused)
+    backend = fused.backend if backend_choice == "explicit" else "auto"
+
+    # Prove `auto` selects the fused path and not `torch`
+    assert pick_fused_backend(subject, rt_inv, rt_inv.new_zeros(1, h * w, 3), h, w) == fused.backend
+    out_fused = render(subject, k_inv, rt_inv, sdd, h, w, n_samples=32, soft_labels=soft_labels, backend=fused.backend)
+    out_auto = render(subject, k_inv, rt_inv, sdd, h, w, n_samples=32, soft_labels=soft_labels, backend="auto")
+    torch.testing.assert_close(out_auto, out_fused, rtol=0, atol=0)
+
+    # Confirm the reference `torch` path produces nonzero tangents on `soft_labels=True`
+    if soft_labels:
+
+        def f_ref(rt):
+            return render(subject, k_inv, rt, sdd, h, w, n_samples=32, soft_labels=True, backend="torch")
+
+        _, ref_jvp = torch.func.jvp(f_ref, (rt_inv,), (d_rt,))
+        assert ref_jvp.norm().item() > 1e-2
+        ref_jac = torch.func.jacfwd(f_ref)(rt_inv)
+        assert ref_jac[..., 0, 3].norm().item() > 1e-2
+        with torch.autograd.forward_ad.dual_level():
+            _, ref_dual_t = torch.autograd.forward_ad.unpack_dual(
+                f_ref(torch.autograd.forward_ad.make_dual(rt_inv, d_rt))
+            )
+            assert ref_dual_t is not None and ref_dual_t.norm().item() > 1e-2
+
+    def f_fused(rt):
+        return render(subject, k_inv, rt, sdd, h, w, n_samples=32, soft_labels=soft_labels, backend=backend)
+
+    pattern = rf"{fused.backend}.*backend='torch'"
+    with pytest.raises(NotImplementedError, match=pattern):
+        torch.func.jvp(f_fused, (rt_inv,), (d_rt,))
+    with pytest.raises(NotImplementedError, match=pattern):
+        torch.func.jvp(f_fused, (rt_inv,), (torch.zeros_like(rt_inv),))
+    with pytest.raises(NotImplementedError, match=pattern):
+        torch.func.jacfwd(f_fused)(rt_inv)
+    with torch.autograd.forward_ad.dual_level():
+        rt_dual = torch.autograd.forward_ad.make_dual(rt_inv, d_rt)
+        with pytest.raises(NotImplementedError, match=pattern):
+            f_fused(rt_dual)
+
+    # Also for a tangent that only enters in the backward pass of an earlier render
+    rt_req = rt_inv.clone().requires_grad_(True)
+    out = f_fused(rt_req)
+    with torch.autograd.forward_ad.dual_level(), pytest.raises(NotImplementedError, match=pattern):
+        torch.autograd.grad(out, rt_req, torch.autograd.forward_ad.make_dual(torch.ones_like(out), out.detach()))
+
+    # Ordinary rendering and reverse-mode gradients remain unaffected
+    rt_req = rt_inv.clone().requires_grad_(True)
+    out = f_fused(rt_req)
+    out.sum().backward()
+    assert torch.isfinite(out).all() and rt_req.grad is not None and torch.isfinite(rt_req.grad).all()
+
+
+def test_fused_rejects_forward_ad_under_torch_compile(fused):
+    subject, k_inv, rt_inv, d_rt, sdd, h, w = _asymmetric_forward_ad_setup(fused)
+
+    def f(rt):
+        return render(subject, k_inv, rt, sdd, h, w, n_samples=32, soft_labels=True, backend="auto")
+
+    torch._dynamo.reset()
+    f_c = torch.compile(f)
+    with torch.autograd.forward_ad.dual_level():
+        assert f_c(rt_inv).shape == (1, 2, h, w)
+        rt_dual = torch.autograd.forward_ad.make_dual(rt_inv, d_rt)
+        with pytest.raises(NotImplementedError, match=rf"{fused.backend}.*backend='torch'"):
+            f_c(rt_dual)
+
+    torch._dynamo.reset()
+    with pytest.raises(NotImplementedError, match=rf"{fused.backend}.*backend='torch'"):
+        torch.func.jvp(f_c, (rt_inv,), (d_rt,))
+
+    torch._dynamo.reset()
+    with pytest.raises(NotImplementedError, match=rf"{fused.backend}.*backend='torch'"):
+        torch.func.jacfwd(f_c)(rt_inv)

@@ -2,7 +2,7 @@ import torch
 from jaxtyping import Float
 
 from ..data import Subject
-from ._fused import FUSED_BACKENDS, pick_fused_backend, render_fused
+from ._fused import FUSED_BACKENDS, pick_fused_backend, reject_compiled_dual_inputs, render_fused
 from ._torch import render_torch
 
 
@@ -57,8 +57,14 @@ def render(
             `"metal"` uses the fused Metal shader (MPS); `"auto"` (default) picks
             `"triton"` on CUDA or `"metal"` on MPS with fp32/fp16/bf16 when eligible
             and `"torch"` otherwise. The backends agree to float32 sampling precision
-            (~1e-5) and assume an affine `rt_inv`; `"triton"` and `"metal"` have no
-            double backward.
+            (~1e-5) and assume an affine `rt_inv`. `"triton"` and `"metal"` are
+            differentiable through `.backward()` and `torch.autograd.grad` only: no
+            double backward, `torch.func.grad`/`vjp`, or forward-mode AD. For the last,
+            use `backend="torch"` (before PyTorch 2.15, only with multi-class
+            `soft_labels`). Under `torch.compile`, rendering with them inside
+            `torch.autograd.forward_ad.dual_level` needs a graph break, so
+            `fullgraph=True` raises there, as it does in forward-mode `torch.func`
+            transforms before PyTorch 2.16.
 
     Returns:
         Rendered synthetic radiograph. Shape is `(B, C, H, W)` where `C` is
@@ -70,6 +76,7 @@ def render(
     device, dtype = rt_inv.device, rt_inv.dtype
 
     # Get the ray endpoints in camera coordinates
+    ray_inputs = (k_inv, sdd) if tgt is None else (sdd,) if src is None and orthographic else ()
     if tgt is None:
         tgt = _make_tgt(k_inv, sdd, height, width, device, dtype)
     if src is None:
@@ -82,6 +89,9 @@ def render(
     if backend == "auto":
         backend = pick_fused_backend(subject, rt_inv, tgt, height, width) or "torch"
     if backend in FUSED_BACKENDS:
+        # The caller's own tensors, not just those derived from them: see `reject_compiled_dual_inputs`
+        volume = (subject._image_hu, subject.image, subject.world_to_voxel)
+        reject_compiled_dual_inputs(backend, *ray_inputs, rt_inv, src, tgt, *volume)
         return render_fused(backend, subject, rt_inv, src, tgt, step_size, n_samples, height, width, soft_labels)
     if backend == "torch":
         return render_torch(subject, rt_inv, src, tgt, step_size, n_samples, height, width, soft_labels)
